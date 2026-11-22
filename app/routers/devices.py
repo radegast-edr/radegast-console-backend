@@ -85,10 +85,12 @@ async def list_devices(
     )
     teams = result.scalars().all()
     devices = set()
+    device_groups: dict[int, list[int]] = {}
     for team in teams:
         for group in team.groups:
             for device in group.devices:
                 if device.deleted_at is None:
+                    device_groups.setdefault(device.id, []).append(group.id)
                     devices.add(device)
 
     return [
@@ -103,6 +105,7 @@ async def list_devices(
             rustinel_version=d.rustinel_version,
             os=d.os,
             total_space_used=d.total_space_used or 0,
+            group_ids=device_groups.get(d.id, []),
         )
         for d in devices
     ]

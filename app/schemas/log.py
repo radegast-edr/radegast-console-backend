@@ -88,6 +88,19 @@ class LogCountResponse(BaseModel):
     total_count: int
 
 
+class FilterOption(BaseModel):
+    id: str
+    name: str
+
+
+class LogFilterOptionsResponse(BaseModel):
+    severities: list[str]
+    groups: list[FilterOption]
+    devices: list[FilterOption]
+    rules: list[FilterOption]
+    states: list[str]
+
+
 class DevicePublicKeyResponse(BaseModel):
     user_id: int
     public_key: str

@@ -850,3 +850,194 @@ class TestTriggeredRule:
         # Check device space accumulated
         dev_resp = await auth_client.get(f"/devices/{device_id}")
         assert dev_resp.json()["total_space_used"] == expected_bytes1 + expected_bytes2
+
+
+@pytest.mark.asyncio
+class TestLogFilterOptionsAndFiltering:
+    async def test_filter_options_endpoint(self, auth_client: AsyncClient):
+        # Setup group & device
+        resp = await auth_client.get("/teams/")
+        team_id = resp.json()[0]["id"]
+        resp = await auth_client.get(f"/teams/{team_id}/groups")
+        group_id = resp.json()[0]["id"]
+
+        resp = await auth_client.post("/devices/", json={"name": "Filter-Dev-1", "group_id": group_id})
+        token = resp.json()["token"]
+
+        device_client = AsyncClient(transport=auth_client._transport, base_url="http://test")
+        await device_client.post("/auth/device/login", json={"token": token})
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+        # Submit logs with high & medium severities (both >= default user level)
+        await device_client.post(
+            "/logs/",
+            json={"time": now.isoformat(), "content": "log1", "severity": "high"},
+        )
+        await device_client.post(
+            "/logs/",
+            json={"time": now.isoformat(), "content": "log2", "severity": "medium"},
+        )
+
+        resp = await auth_client.get("/logs/filter-options")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert "severities" in data
+        assert "groups" in data
+        assert "devices" in data
+        assert "rules" in data
+        assert "states" in data
+
+        assert "high" in data["severities"]
+        assert "medium" in data["severities"]
+        assert any(d["name"] == "Filter-Dev-1" for d in data["devices"])
+        assert any(g["id"] == str(group_id) for g in data["groups"])
+
+    async def test_filtering_by_severities(self, auth_client: AsyncClient):
+        resp = await auth_client.get("/teams/")
+        team_id = resp.json()[0]["id"]
+        resp = await auth_client.get(f"/teams/{team_id}/groups")
+        group_id = resp.json()[0]["id"]
+
+        resp = await auth_client.post("/devices/", json={"name": "Sev-Dev", "group_id": group_id})
+        token = resp.json()["token"]
+        device_client = AsyncClient(transport=auth_client._transport, base_url="http://test")
+        await device_client.post("/auth/device/login", json={"token": token})
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+        await device_client.post("/logs/", json={"time": now.isoformat(), "content": "c1", "severity": "critical"})
+        await device_client.post("/logs/", json={"time": now.isoformat(), "content": "c2", "severity": "medium"})
+
+        # Query severities=critical
+        resp = await auth_client.get("/logs/?severities=critical")
+        assert resp.status_code == 200
+        logs = resp.json()
+        assert all(item["severity"] == "critical" for item in logs)
+        assert any(item["content"] == "c1" for item in logs)
+        assert not any(item["content"] == "c2" for item in logs)
+
+        # Count with severities=critical
+        c_resp = await auth_client.get("/logs/count?severities=critical")
+        assert c_resp.status_code == 200
+        assert c_resp.json()["total_count"] >= 1
+
+    async def test_filtering_by_device_and_group(self, auth_client: AsyncClient):
+        resp = await auth_client.get("/teams/")
+        team_id = resp.json()[0]["id"]
+        resp = await auth_client.get(f"/teams/{team_id}/groups")
+        group_id = resp.json()[0]["id"]
+
+        # Create two devices
+        resp1 = await auth_client.post("/devices/", json={"name": "Dev-A", "group_id": group_id})
+        dev_a_id = resp1.json()["id"]
+        token_a = resp1.json()["token"]
+
+        resp2 = await auth_client.post("/devices/", json={"name": "Dev-B", "group_id": group_id})
+        resp2.json()["id"]
+        token_b = resp2.json()["token"]
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+
+        device_client_a = AsyncClient(transport=auth_client._transport, base_url="http://test")
+        await device_client_a.post("/auth/device/login", json={"token": token_a})
+        await device_client_a.post("/logs/", json={"time": now.isoformat(), "content": "from_a", "severity": "high"})
+
+        device_client_b = AsyncClient(transport=auth_client._transport, base_url="http://test")
+        await device_client_b.post("/auth/device/login", json={"token": token_b})
+        await device_client_b.post("/logs/", json={"time": now.isoformat(), "content": "from_b", "severity": "high"})
+
+        # Filter by device_ids=dev_a_id
+        resp = await auth_client.get(f"/logs/?device_ids={dev_a_id}")
+        assert resp.status_code == 200
+        logs = resp.json()
+        assert all(item["device_id"] == dev_a_id for item in logs)
+        assert any(item["content"] == "from_a" for item in logs)
+        assert not any(item["content"] == "from_b" for item in logs)
+
+        # Filter by group_ids=group_id
+        resp = await auth_client.get(f"/logs/?group_ids={group_id}")
+        assert resp.status_code == 200
+        logs = resp.json()
+        assert any(item["content"] == "from_a" for item in logs)
+        assert any(item["content"] == "from_b" for item in logs)
+
+    async def test_filtering_by_states_basic_and_extended_edr(self, auth_client: AsyncClient):
+        resp = await auth_client.get("/teams/")
+        team_id = resp.json()[0]["id"]
+        resp = await auth_client.get(f"/teams/{team_id}/groups")
+        group_id = resp.json()[0]["id"]
+
+        # Ensure basic mode first
+        await auth_client.put("/user/extended-edr", json={"extended_edr_enabled": False})
+
+        resp = await auth_client.post("/devices/", json={"name": "State-Dev", "group_id": group_id})
+        token = resp.json()["token"]
+        device_client = AsyncClient(transport=auth_client._transport, base_url="http://test")
+        await device_client.post("/auth/device/login", json={"token": token})
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+        r1 = await device_client.post("/logs/", json={"time": now.isoformat(), "content": "log_new", "severity": "high"})
+        log_new_id = r1.json()["id"]
+
+        r2 = await device_client.post("/logs/", json={"time": now.isoformat(), "content": "log_read", "severity": "high"})
+        log_read_id = r2.json()["id"]
+        await auth_client.post(f"/logs/{log_read_id}/seen")
+
+        r3 = await device_client.post("/logs/", json={"time": now.isoformat(), "content": "log_tp", "severity": "high"})
+        log_tp_id = r3.json()["id"]
+        await auth_client.patch(f"/logs/{log_tp_id}/resolve", json={"alert_resolution": "true_positive"})
+
+        r4 = await device_client.post("/logs/", json={"time": now.isoformat(), "content": "log_fp", "severity": "high"})
+        log_fp_id = r4.json()["id"]
+        await auth_client.patch(f"/logs/{log_fp_id}/resolve", json={"alert_resolution": "false_positive"})
+
+        # 1. Basic mode queries
+        resp = await auth_client.get("/logs/?states=new")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_new_id in ids
+        assert log_read_id not in ids
+        assert log_tp_id not in ids
+        assert log_fp_id not in ids
+
+        resp = await auth_client.get("/logs/?states=read")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_read_id in ids
+        assert log_new_id not in ids
+
+        resp = await auth_client.get("/logs/?states=tp")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_tp_id in ids
+        assert log_fp_id not in ids
+
+        resp = await auth_client.get("/logs/?states=fp")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_fp_id in ids
+        assert log_tp_id not in ids
+
+        # 2. Extended EDR mode queries
+        await auth_client.put("/user/extended-edr", json={"extended_edr_enabled": True})
+
+        # In extended EDR, unresolved alerts (even if seen) are 'new'
+        # Set resolution of a log to 'read'
+        r5 = await device_client.post("/logs/", json={"time": now.isoformat(), "content": "log_edr_read", "severity": "high"})
+        log_edr_read_id = r5.json()["id"]
+        await auth_client.patch(f"/logs/{log_edr_read_id}/resolve", json={"alert_resolution": "read"})
+
+        resp = await auth_client.get("/logs/?states=read")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_edr_read_id in ids
+
+        resp = await auth_client.get("/logs/?states=tp")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_tp_id in ids
+
+        resp = await auth_client.get("/logs/?states=fp")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()]
+        assert log_fp_id in ids

@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -20,8 +20,10 @@ from app.models.user import User
 from app.schemas.log import (
     ExclusionGroupResponse,
     ExclusionRefResponse,
+    FilterOption,
     LogCountResponse,
     LogCreate,
+    LogFilterOptionsResponse,
     LogResolveRequest,
     LogResponse,
     TriggeredRuleResponse,
@@ -263,6 +265,11 @@ async def mark_log_seen(
 @router.get("/count", response_model=LogCountResponse)
 async def get_logs_count(
     device_id: int | None = None,
+    device_ids: list[int] | None = Query(None),
+    group_ids: list[int] | None = Query(None),
+    severities: list[LogSeverity] | None = Query(None),
+    rule_ids: list[str] | None = Query(None),
+    states: list[str] | None = Query(None),
     from_time: datetime | None = None,
     to_time: datetime | None = None,
     min_level: LogSeverity | None = None,
@@ -282,7 +289,18 @@ async def get_logs_count(
     else:
         query = select(func.count(Log.id)).where(Log.device_id.in_(visible_device_ids))
 
-    query = filter_logs(query, from_time, to_time, min_level, user)
+    query = filter_logs(
+        query,
+        from_time,
+        to_time,
+        min_level,
+        user,
+        device_ids=device_ids,
+        group_ids=group_ids,
+        severities=severities,
+        rule_ids=rule_ids,
+        states=states,
+    )
 
     if unread_only:
         if user.extended_edr_enabled:
@@ -300,9 +318,139 @@ async def get_logs_count(
     return LogCountResponse(total_count=count)
 
 
+@router.get("/filter-options", response_model=LogFilterOptionsResponse)
+async def get_logs_filter_options(
+    from_time: datetime | None = None,
+    to_time: datetime | None = None,
+    min_level: LogSeverity | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    visible_device_ids = await get_visible_device_ids(user, db)
+    if not visible_device_ids:
+        return LogFilterOptionsResponse(severities=[], groups=[], devices=[], rules=[], states=[])
+
+    base_conditions = [Log.device_id.in_(visible_device_ids)]
+    if from_time:
+        base_conditions.append(Log.time >= ensure_utc(from_time).replace(tzinfo=None))
+    if to_time:
+        base_conditions.append(Log.time <= ensure_utc(to_time).replace(tzinfo=None))
+    if not min_level:
+        min_level = user.notification_level
+    sufficient_severities = [s for s in LogSeverity if is_sufficient_severity(s, min_level)]
+    base_conditions.append(or_(Log.severity.is_(None), Log.severity.in_(sufficient_severities)))
+
+    # 1. Severities
+    sev_stmt = select(Log.severity).where(*base_conditions, Log.severity.is_not(None)).distinct()
+    sev_res = await db.execute(sev_stmt)
+    raw_sevs = {s.value for s in sev_res.scalars().all() if s is not None}
+    severity_order = ["critical", "high", "medium", "low", "informational"]
+    severities = [s for s in severity_order if s in raw_sevs]
+
+    # 2. Devices
+    dev_stmt = select(Device.id, Device.name).join(Log, Log.device_id == Device.id).where(*base_conditions).distinct().order_by(Device.name)
+    dev_res = await db.execute(dev_stmt)
+    devices = [FilterOption(id=str(row[0]), name=row[1]) for row in dev_res.all()]
+
+    # 3. Groups
+    grp_stmt = (
+        select(DeviceGroup.id, DeviceGroup.name)
+        .join(device_group_devices, DeviceGroup.id == device_group_devices.c.device_group_id)
+        .join(Log, Log.device_id == device_group_devices.c.device_id)
+        .where(*base_conditions)
+        .distinct()
+        .order_by(DeviceGroup.name)
+    )
+    grp_res = await db.execute(grp_stmt)
+    groups = [FilterOption(id=str(row[0]), name=row[1]) for row in grp_res.all()]
+
+    # 4. Rules
+    rule_stmt = (
+        select(Log.rule_id, PackVersionRule.rule_content)
+        .outerjoin(PackVersionRule, Log.pack_version_rule_id == PackVersionRule.id)
+        .where(*base_conditions, Log.rule_id.is_not(None))
+        .distinct()
+    )
+    rule_res = await db.execute(rule_stmt)
+    rules_map: dict[str, str] = {}
+    for rule_id, rule_content in rule_res.all():
+        if not rule_id:
+            continue
+        rule_name = rule_id
+        if rule_content:
+            for line in rule_content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("title:"):
+                    rule_name = stripped.split(":", 1)[1].strip().strip("\"'")
+                    break
+        rules_map[rule_id] = rule_name
+    rules = [FilterOption(id=rid, name=rname) for rid, rname in sorted(rules_map.items(), key=lambda x: x[1].lower())]
+
+    # 5. States
+    state_stmt = select(
+        func.count(case((Log.excluded_by.is_not(None), 1))).label("has_excluded"),
+        func.count(case((Log.alert_resolution == "true_positive", 1))).label("has_tp"),
+        func.count(case((Log.alert_resolution == "false_positive", 1))).label("has_fp"),
+        func.count(case((Log.alert_resolution == "read", 1))).label("has_read_res"),
+        func.count(case((or_(Log.alert_resolution.is_(None), Log.alert_resolution == "none"), 1))).label("has_unresolved"),
+    ).where(*base_conditions)
+    state_res = await db.execute(state_stmt)
+    counts = state_res.one()
+
+    found_states = set()
+    if counts.has_excluded > 0:
+        found_states.add("excluded")
+    if counts.has_tp > 0:
+        found_states.add("tp")
+    if counts.has_fp > 0:
+        found_states.add("fp")
+
+    if user.extended_edr_enabled:
+        if counts.has_read_res > 0:
+            found_states.add("read")
+        if counts.has_unresolved > 0:
+            found_states.add("new")
+    else:
+        if counts.has_read_res > 0:
+            found_states.add("read")
+        else:
+            seen_stmt = select(func.count(Log.id)).where(
+                *base_conditions,
+                select(LogSeen.log_id).where(LogSeen.user_id == user.id, LogSeen.log_id == Log.id).exists(),
+            )
+            seen_cnt = (await db.execute(seen_stmt)).scalar_one()
+            if seen_cnt > 0:
+                found_states.add("read")
+
+        if counts.has_unresolved > 0:
+            unseen_stmt = select(func.count(Log.id)).where(
+                *base_conditions,
+                or_(Log.alert_resolution.is_(None), Log.alert_resolution == "none"),
+                ~select(LogSeen.log_id).where(LogSeen.user_id == user.id, LogSeen.log_id == Log.id).exists(),
+            )
+            unseen_cnt = (await db.execute(unseen_stmt)).scalar_one()
+            if unseen_cnt > 0:
+                found_states.add("new")
+
+    states = [s for s in ["new", "read", "fp", "tp", "excluded"] if s in found_states]
+
+    return LogFilterOptionsResponse(
+        severities=severities,
+        groups=groups,
+        devices=devices,
+        rules=rules,
+        states=states,
+    )
+
+
 @router.get("/", response_model=list[LogResponse])
 async def list_logs(
     device_id: int | None = None,
+    device_ids: list[int] | None = Query(None),
+    group_ids: list[int] | None = Query(None),
+    severities: list[LogSeverity] | None = Query(None),
+    rule_ids: list[str] | None = Query(None),
+    states: list[str] | None = Query(None),
     from_time: datetime | None = None,
     to_time: datetime | None = None,
     min_level: LogSeverity | None = None,
@@ -327,7 +475,18 @@ async def list_logs(
     else:
         query = select(Log).where(Log.device_id.in_(visible_device_ids))
 
-    query = filter_logs(query, from_time, to_time, min_level, user)
+    query = filter_logs(
+        query,
+        from_time,
+        to_time,
+        min_level,
+        user,
+        device_ids=device_ids,
+        group_ids=group_ids,
+        severities=severities,
+        rule_ids=rule_ids,
+        states=states,
+    )
     query = (
         query.options(
             selectinload(Log.pack_version_rule).selectinload(PackVersionRule.pack_version).selectinload(PackVersion.pack),

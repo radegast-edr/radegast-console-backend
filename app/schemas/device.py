@@ -21,6 +21,7 @@ class DeviceResponse(BaseModel):
     rustinel_version: str | None = None
     os: str | None = None
     total_space_used: int = 0
+    effective_quota_bytes: int | None = None
     group_ids: list[int] = []
 
     model_config = {"from_attributes": True}
@@ -37,6 +38,7 @@ class DeviceDetailResponse(BaseModel):
     rustinel_version: str | None = None
     os: str | None = None
     total_space_used: int = 0
+    effective_quota_bytes: int | None = None
     group_ids: list[int] = []
     groups: list[DeviceGroupResponse]
 

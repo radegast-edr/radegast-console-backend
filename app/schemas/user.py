@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.models.log import LogSeverity
 
@@ -34,8 +34,22 @@ class UserResponse(BaseModel):
     deletion_requested_at: datetime | None = None
     deletion_scheduled_at: datetime | None = None
     total_space_used: int = 0
+    quota_bytes: int | None = None
+    effective_quota_bytes: int | None = None
+    default_quota_bytes: int | None = None
 
     model_config = {"from_attributes": True}
+
+
+class UserQuotaUpdate(BaseModel):
+    quota_bytes: int | None = None
+
+    @field_validator("quota_bytes")
+    @classmethod
+    def validate_quota_bytes(cls, v: int | None) -> int | None:
+        if v is not None and v < -1:
+            raise ValueError("quota_bytes must be null, -1 (unlimited), or >= 0")
+        return v
 
 
 class UserDetailResponse(BaseModel):

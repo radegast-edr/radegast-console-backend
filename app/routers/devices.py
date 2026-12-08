@@ -27,6 +27,7 @@ from app.services.permissions import (
     has_team_admin_permission,
     is_user_member_of_team_transitive,
 )
+from app.services.quotas import build_device_response, build_group_response, resolve_device_quota_bytes
 from app.utils import utc_now
 
 router = APIRouter(prefix="/devices", tags=["devices"])
@@ -81,7 +82,9 @@ async def list_devices(
     if not team_ids:
         return []
     result = await db.execute(
-        select(Team).options(selectinload(Team.groups).selectinload(DeviceGroup.devices)).where(Team.id.in_(list(team_ids)))
+        select(Team)
+        .options(selectinload(Team.groups).selectinload(DeviceGroup.devices).selectinload(Device.groups))
+        .where(Team.id.in_(list(team_ids)))
     )
     teams = result.scalars().all()
     devices = set()
@@ -93,22 +96,7 @@ async def list_devices(
                     device_groups.setdefault(device.id, []).append(group.id)
                     devices.add(device)
 
-    return [
-        DeviceResponse(
-            id=d.id,
-            name=d.name,
-            signature_public_key=d.signature_public_key,
-            encryption_public_key=d.encryption_public_key,
-            last_seen=d.last_seen,
-            healthy=d.healthy,
-            agent_version=d.agent_version,
-            rustinel_version=d.rustinel_version,
-            os=d.os,
-            total_space_used=d.total_space_used or 0,
-            group_ids=device_groups.get(d.id, []),
-        )
-        for d in devices
-    ]
+    return [build_device_response(d, group_ids=device_groups.get(d.id, [])) for d in devices]
 
 
 @router.get("/config")
@@ -191,7 +179,8 @@ async def get_device(
         rustinel_version=device.rustinel_version,
         os=device.os,
         total_space_used=device.total_space_used or 0,
-        groups=[{"id": g.id, "name": g.name} for g in device.groups],
+        effective_quota_bytes=resolve_device_quota_bytes(device),
+        groups=[build_group_response(g) for g in device.groups],
     )
 
 

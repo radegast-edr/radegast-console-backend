@@ -27,6 +27,8 @@ settings.enable_email_worker = False
 settings.enable_space_usage_worker = False
 # Disable device deletion worker for tests
 settings.enable_device_deletion_worker = False
+# Disable quota enforcement worker for tests
+settings.enable_quota_enforcement_worker = False
 # Disable secure cookies for tests
 auth_router.SECURE_COOKIE = False
 user_router.SECURE_COOKIE = False

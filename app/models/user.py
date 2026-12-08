@@ -48,6 +48,7 @@ class User(Base):
     deletion_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deletion_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     total_space_used: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)
+    quota_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
     public_keys = relationship("PublicKey", back_populates="user", cascade="all, delete-orphan")
     teams = relationship("Team", secondary=team_users, back_populates="users")
     hardware_tokens = relationship("HardwareToken", back_populates="user", cascade="all, delete-orphan")

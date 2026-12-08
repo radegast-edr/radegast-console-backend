@@ -16,6 +16,8 @@ class DeviceGroup(Base):
     response_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     response_min_severity: Mapped[str] = mapped_column(String(50), default="critical", server_default="critical")
     total_space_used: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)
+    quota_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
+    device_quota_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
 
     devices = relationship("Device", secondary=device_group_devices, back_populates="groups")
     teams = relationship("Team", secondary=team_device_groups, back_populates="groups")

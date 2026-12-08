@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     space_usage_interval_minutes: int = 15
     enable_device_deletion_worker: bool = True
     device_deletion_interval_minutes: int = 15
+    default_user_quota_mb: int | None = None
+    default_group_quota_mb: int | None = None
+    default_device_quota_mb: int | None = None
+    enable_quota_enforcement_worker: bool = True
+    quota_enforcement_interval_minutes: int = 15
 
     model_config = {"env_prefix": "radegast_"}
 

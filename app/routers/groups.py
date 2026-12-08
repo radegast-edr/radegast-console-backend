@@ -20,6 +20,7 @@ from app.schemas.team import (
     DeviceGroupResponse,
     DeviceRemovePayload,
     GroupKeysSetup,
+    GroupQuotaUpdate,
     GroupUnlinkPayload,
     TeamResponse,
 )
@@ -32,6 +33,14 @@ from app.services.permissions import (
     has_group_pack_write_permission,
     has_team_admin_permission,
     is_user_member_of_team_transitive,
+)
+from app.services.quotas import (
+    build_group_response,
+    resolve_default_device_quota_bytes,
+    resolve_default_group_quota_bytes,
+    resolve_device_quota_bytes,
+    resolve_group_device_quota_bytes,
+    resolve_group_quota_bytes,
 )
 
 router = APIRouter(prefix="/groups", tags=["groups"])
@@ -61,6 +70,12 @@ class DeviceGroupDetail(BaseModel):
     response_enabled: bool = False
     response_min_severity: str = "critical"
     total_space_used: int = 0
+    quota_bytes: int | None = None
+    effective_quota_bytes: int | None = None
+    default_quota_bytes: int | None = None
+    device_quota_bytes: int | None = None
+    effective_device_quota_bytes: int | None = None
+    default_device_quota_bytes: int | None = None
 
 
 async def _user_has_admin(group: DeviceGroup, user: User, db: AsyncSession) -> bool:
@@ -86,6 +101,12 @@ def _group_detail(group: DeviceGroup, invitations: list[TeamInvitation] | None =
         "response_enabled": group.response_enabled,
         "response_min_severity": group.response_min_severity,
         "total_space_used": group.total_space_used or 0,
+        "quota_bytes": group.quota_bytes,
+        "effective_quota_bytes": resolve_group_quota_bytes(group),
+        "default_quota_bytes": resolve_default_group_quota_bytes(),
+        "device_quota_bytes": group.device_quota_bytes,
+        "effective_device_quota_bytes": resolve_group_device_quota_bytes(group),
+        "default_device_quota_bytes": resolve_default_device_quota_bytes(),
         "teams": [
             {
                 "id": t.id,
@@ -111,6 +132,7 @@ def _group_detail(group: DeviceGroup, invitations: list[TeamInvitation] | None =
                 "rustinel_version": d.rustinel_version,
                 "os": d.os,
                 "total_space_used": d.total_space_used or 0,
+                "effective_quota_bytes": resolve_device_quota_bytes(d),
             }
             for d in group.devices
             if d.deleted_at is None
@@ -153,6 +175,21 @@ def _group_detail(group: DeviceGroup, invitations: list[TeamInvitation] | None =
     }
 
 
+async def _build_user_group_response(
+    group: DeviceGroup,
+    user_id: int,
+    db: AsyncSession,
+    *,
+    has_write: bool | None = None,
+    has_admin: bool | None = None,
+) -> DeviceGroupResponse:
+    if has_write is None:
+        has_write = await has_group_pack_write_permission(group.id, user_id, db)
+    if has_admin is None:
+        has_admin = await has_group_admin_permission(group.id, user_id, db)
+    return build_group_response(group, user_has_pack_write=has_write, user_has_admin=has_admin)
+
+
 @router.get("/", response_model=list[DeviceGroupResponse])
 async def list_groups(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """List all device groups visible to the current user (via their teams)."""
@@ -165,12 +202,7 @@ async def list_groups(user: User = Depends(get_current_user), db: AsyncSession =
     for team in teams:
         for group in team.groups:
             if group.id not in seen:
-                has_write = await has_group_pack_write_permission(group.id, user.id, db)
-                has_admin = await has_group_admin_permission(group.id, user.id, db)
-                resp = DeviceGroupResponse.model_validate(group)
-                resp.user_has_pack_write = has_write
-                resp.user_has_admin = has_admin
-                seen[group.id] = resp
+                seen[group.id] = await _build_user_group_response(group, user.id, db)
     return list(seen.values())
 
 
@@ -187,12 +219,7 @@ async def list_groups_needing_refresh(user: User = Depends(get_current_user), db
     seen = {}
     for group in groups:
         if group.id not in seen:
-            has_write = await has_group_pack_write_permission(group.id, user.id, db)
-            has_admin = await has_group_admin_permission(group.id, user.id, db)
-            resp = DeviceGroupResponse.model_validate(group)
-            resp.user_has_pack_write = has_write
-            resp.user_has_admin = has_admin
-            seen[group.id] = resp
+            seen[group.id] = await _build_user_group_response(group, user.id, db)
     return list(seen.values())
 
 
@@ -206,7 +233,7 @@ async def get_group(
         select(DeviceGroup)
         .options(
             selectinload(DeviceGroup.teams).selectinload(Team.users),
-            selectinload(DeviceGroup.devices),
+            selectinload(DeviceGroup.devices).selectinload(Device.groups),
             selectinload(DeviceGroup.exclusions),
             selectinload(DeviceGroup.prevention_allowlists),
         )
@@ -256,12 +283,35 @@ async def rename_group(
 
     group.name = data.name
     await db.commit()
-    has_write = await has_group_pack_write_permission(group.id, user.id, db)
-    has_admin = await has_group_admin_permission(group.id, user.id, db)
-    resp = DeviceGroupResponse.model_validate(group)
-    resp.user_has_pack_write = has_write
-    resp.user_has_admin = has_admin
-    return resp
+    return await _build_user_group_response(group, user.id, db)
+
+
+@router.patch("/{group_id}/quota", response_model=DeviceGroupResponse)
+async def update_group_quota(
+    group_id: int,
+    data: GroupQuotaUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update overall and/or per-device storage quota overrides for a device group."""
+    result = await db.execute(
+        select(DeviceGroup).options(selectinload(DeviceGroup.teams).selectinload(Team.users)).where(DeviceGroup.id == group_id)
+    )
+    group = result.scalar_one_or_none()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+
+    if not await _user_has_admin(group, user, db):
+        raise HTTPException(status_code=403, detail="No admin permission")
+
+    if "quota_bytes" in data.model_fields_set:
+        group.quota_bytes = data.quota_bytes
+    if "device_quota_bytes" in data.model_fields_set:
+        group.device_quota_bytes = data.device_quota_bytes
+
+    await db.commit()
+    await db.refresh(group)
+    return await _build_user_group_response(group, user.id, db, has_admin=True)
 
 
 @router.post("/{group_id}/teams/{team_id}/unlink", response_model=MessageResponse)
@@ -506,8 +556,4 @@ async def update_group_response(
         )
 
     # 6. Return group representation
-    has_admin = await has_group_admin_permission(group.id, user.id, db)
-    resp = DeviceGroupResponse.model_validate(group)
-    resp.user_has_pack_write = True
-    resp.user_has_admin = has_admin
-    return resp
+    return await _build_user_group_response(group, user.id, db, has_write=True)

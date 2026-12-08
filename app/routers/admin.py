@@ -19,10 +19,11 @@ from app.models.pack_version_rule import PackVersionRule
 from app.models.user import User, UserRole
 from app.schemas.device import DeviceResponse
 from app.schemas.pack import PackResponse
-from app.schemas.user import UserResponse
+from app.schemas.user import UserQuotaUpdate, UserResponse
 from app.services.auth import hash_password
 from app.services.email import send_email, send_password_reset_email
 from app.services.packs import delete_pack_files
+from app.services.quotas import build_device_response, resolve_default_user_quota_bytes, resolve_user_quota_bytes
 from app.utils import ensure_utc, utc_now
 
 
@@ -55,6 +56,41 @@ def _require_admin(user: User):
         raise HTTPException(status_code=403, detail="Admin role required")
 
 
+def _build_admin_user_response(u: User) -> UserResponse:
+    req_level = "none"
+    if u.role.value == "admin":
+        req_level = settings.mfa_required_level_admin
+    elif u.role.value == "maintainer":
+        req_level = settings.mfa_required_level_maintainer
+    elif u.role.value == "user":
+        req_level = settings.mfa_required_level_user
+
+    conf_level = "none"
+    if len(u.hardware_tokens) > 0:
+        conf_level = "hardware_token"
+    elif u.otp_enabled and u.otp_secret:
+        conf_level = "otp"
+
+    setup_missing = not user_has_required_mfa_setup(u, req_level)
+
+    return UserResponse(
+        id=u.id,
+        email=u.email,
+        role=u.role.value if hasattr(u.role, "value") else str(u.role),
+        verified=u.verified,
+        has_keys=len(u.public_keys) > 0,
+        mfa_required_level=req_level,
+        mfa_setup_missing=setup_missing,
+        mfa_configured_level=conf_level,
+        extended_edr_enabled=u.extended_edr_enabled,
+        api_keys_enabled=u.api_keys_enabled,
+        total_space_used=u.total_space_used or 0,
+        quota_bytes=u.quota_bytes,
+        effective_quota_bytes=resolve_user_quota_bytes(u),
+        default_quota_bytes=resolve_default_user_quota_bytes(),
+    )
+
+
 @router.get("/users", response_model=list[UserResponse])
 async def list_all_users(
     user: User = Depends(get_current_user),
@@ -63,41 +99,28 @@ async def list_all_users(
     _require_admin(user)
     result = await db.execute(select(User).options(selectinload(User.hardware_tokens), selectinload(User.public_keys)))
     users = result.scalars().all()
+    return [_build_admin_user_response(u) for u in users]
 
-    response_users = []
-    for u in users:
-        req_level = "none"
-        if u.role.value == "admin":
-            req_level = settings.mfa_required_level_admin
-        elif u.role.value == "maintainer":
-            req_level = settings.mfa_required_level_maintainer
-        elif u.role.value == "user":
-            req_level = settings.mfa_required_level_user
 
-        conf_level = "none"
-        if len(u.hardware_tokens) > 0:
-            conf_level = "hardware_token"
-        elif u.otp_enabled and u.otp_secret:
-            conf_level = "otp"
+@router.patch("/users/{user_id}/quota", response_model=UserResponse)
+async def update_user_quota(
+    user_id: int,
+    data: UserQuotaUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(user)
+    result = await db.execute(
+        select(User).options(selectinload(User.hardware_tokens), selectinload(User.public_keys)).where(User.id == user_id)
+    )
+    target = result.scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
 
-        setup_missing = not user_has_required_mfa_setup(u, req_level)
-
-        response_users.append(
-            UserResponse(
-                id=u.id,
-                email=u.email,
-                role=u.role.value if hasattr(u.role, "value") else str(u.role),
-                verified=u.verified,
-                has_keys=len(u.public_keys) > 0,
-                mfa_required_level=req_level,
-                mfa_setup_missing=setup_missing,
-                mfa_configured_level=conf_level,
-                extended_edr_enabled=u.extended_edr_enabled,
-                api_keys_enabled=u.api_keys_enabled,
-                total_space_used=u.total_space_used or 0,
-            )
-        )
-    return response_users
+    target.quota_bytes = data.quota_bytes
+    await db.commit()
+    await db.refresh(target)
+    return _build_admin_user_response(target)
 
 
 @router.delete("/users/{user_id}")
@@ -126,8 +149,9 @@ async def list_all_devices(
     db: AsyncSession = Depends(get_db),
 ):
     _require_admin(user)
-    result = await db.execute(select(Device).where(Device.deleted_at.is_(None)))
-    return result.scalars().all()
+    result = await db.execute(select(Device).options(selectinload(Device.groups)).where(Device.deleted_at.is_(None)))
+    devices = result.scalars().all()
+    return [build_device_response(d, group_ids=[g.id for g in d.groups]) for d in devices]
 
 
 @router.delete("/devices/{device_id}")

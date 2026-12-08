@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class TeamCreate(BaseModel):
@@ -52,6 +52,12 @@ class DeviceGroupResponse(BaseModel):
     response_enabled: bool = False
     response_min_severity: str = "critical"
     total_space_used: int = 0
+    quota_bytes: int | None = None
+    effective_quota_bytes: int | None = None
+    default_quota_bytes: int | None = None
+    device_quota_bytes: int | None = None
+    effective_device_quota_bytes: int | None = None
+    default_device_quota_bytes: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -68,9 +74,27 @@ class DeviceGroupDetailResponse(BaseModel):
     response_enabled: bool = False
     response_min_severity: str = "critical"
     total_space_used: int = 0
+    quota_bytes: int | None = None
+    effective_quota_bytes: int | None = None
+    default_quota_bytes: int | None = None
+    device_quota_bytes: int | None = None
+    effective_device_quota_bytes: int | None = None
+    default_device_quota_bytes: int | None = None
     # devices imported lazily to avoid circular import — built manually in router
 
     model_config = {"from_attributes": True}
+
+
+class GroupQuotaUpdate(BaseModel):
+    quota_bytes: int | None = None
+    device_quota_bytes: int | None = None
+
+    @field_validator("quota_bytes", "device_quota_bytes")
+    @classmethod
+    def validate_quota_bytes(cls, v: int | None) -> int | None:
+        if v is not None and v < -1:
+            raise ValueError("quota value must be null, -1 (unlimited), or >= 0")
+        return v
 
 
 class TeamMemberResponse(BaseModel):

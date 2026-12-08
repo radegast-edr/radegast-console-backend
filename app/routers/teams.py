@@ -39,6 +39,7 @@ from app.services.permissions import (
     is_user_member_of_team_transitive,
     mark_team_groups_refresh,
 )
+from app.services.quotas import build_device_response, build_group_response
 
 
 class MessageResponse(BaseModel):
@@ -405,10 +406,7 @@ async def list_team_groups(
     for g in groups:
         has_write = await has_group_pack_write_permission(g.id, user.id, db)
         has_admin = await has_group_admin_permission(g.id, user.id, db)
-        resp = DeviceGroupResponse.model_validate(g)
-        resp.user_has_pack_write = has_write
-        resp.user_has_admin = has_admin
-        groups_mapped.append(resp)
+        groups_mapped.append(build_group_response(g, user_has_pack_write=has_write, user_has_admin=has_admin))
     return groups_mapped
 
 
@@ -432,10 +430,7 @@ async def create_team_group(
 
     has_write = await has_group_pack_write_permission(group.id, user.id, db)
     has_admin = await has_group_admin_permission(group.id, user.id, db)
-    resp = DeviceGroupResponse.model_validate(group)
-    resp.user_has_pack_write = has_write
-    resp.user_has_admin = has_admin
-    return resp
+    return build_group_response(group, user_has_pack_write=has_write, user_has_admin=has_admin)
 
 
 @router.post("/{team_id}/groups/{group_id}/link", response_model=MessageResponse)
@@ -482,7 +477,9 @@ async def list_team_devices(
 ):
     team = await _get_user_team(team_id, user, db)
     result = await db.execute(
-        select(DeviceGroup).options(selectinload(DeviceGroup.devices)).where(DeviceGroup.id.in_([g.id for g in team.groups]))
+        select(DeviceGroup)
+        .options(selectinload(DeviceGroup.devices).selectinload(Device.groups))
+        .where(DeviceGroup.id.in_([g.id for g in team.groups]))
     )
     groups = result.scalars().all()
     seen: dict[int, Device] = {}
@@ -490,21 +487,7 @@ async def list_team_devices(
         for d in g.devices:
             if d.deleted_at is None:
                 seen[d.id] = d
-    return [
-        DeviceResponse(
-            id=d.id,
-            name=d.name,
-            signature_public_key=d.signature_public_key,
-            encryption_public_key=d.encryption_public_key,
-            last_seen=d.last_seen,
-            healthy=d.healthy,
-            agent_version=d.agent_version,
-            rustinel_version=d.rustinel_version,
-            os=d.os,
-            total_space_used=d.total_space_used or 0,
-        )
-        for d in seen.values()
-    ]
+    return [build_device_response(d) for d in seen.values()]
 
 
 async def _get_user_team(team_id: int, user: User, db: AsyncSession) -> Team:

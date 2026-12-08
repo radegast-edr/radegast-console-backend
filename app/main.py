@@ -36,6 +36,7 @@ from app.schemas.health import HealthResponse
 from app.services.account_deletion import process_account_deletions_loop
 from app.services.device_deletion import process_deleted_devices_loop
 from app.services.email import process_email_queue_loop
+from app.services.quotas import process_quota_enforcement_loop
 from app.services.space_usage import process_space_usage_loop
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ async def lifespan(_app: FastAPI):
     deletion_task = None
     space_task = None
     device_deletion_task = None
+    quota_task = None
     if settings.enable_email_worker:
         email_task = asyncio.create_task(process_email_queue_loop())
         deletion_task = asyncio.create_task(process_account_deletions_loop())
@@ -59,6 +61,8 @@ async def lifespan(_app: FastAPI):
         space_task = asyncio.create_task(process_space_usage_loop())
     if settings.enable_device_deletion_worker:
         device_deletion_task = asyncio.create_task(process_deleted_devices_loop())
+    if settings.enable_quota_enforcement_worker:
+        quota_task = asyncio.create_task(process_quota_enforcement_loop())
 
     try:
         yield
@@ -85,6 +89,12 @@ async def lifespan(_app: FastAPI):
             device_deletion_task.cancel()
             try:
                 await device_deletion_task
+            except asyncio.CancelledError:
+                pass
+        if quota_task:
+            quota_task.cancel()
+            try:
+                await quota_task
             except asyncio.CancelledError:
                 pass
 

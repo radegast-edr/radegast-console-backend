@@ -68,6 +68,7 @@ from app.services.email import (
     send_recovery_used_notification,
     send_severity_changed_email,
 )
+from app.services.quotas import resolve_default_user_quota_bytes, resolve_user_quota_bytes
 from app.utils import ensure_utc, get_client_ip, utc_now
 
 _client_ip = get_client_ip
@@ -329,6 +330,9 @@ async def me(user: User = Depends(get_current_user), db: AsyncSession = Depends(
         deletion_requested_at=user.deletion_requested_at,
         deletion_scheduled_at=user.deletion_scheduled_at,
         total_space_used=user.total_space_used or 0,
+        quota_bytes=user.quota_bytes,
+        effective_quota_bytes=resolve_user_quota_bytes(user),
+        default_quota_bytes=resolve_default_user_quota_bytes(),
     )
 
 

@@ -191,6 +191,11 @@ Environment variables with the `RADEGAST_` prefix control all configuration sett
 | `RADEGAST_SPACE_USAGE_INTERVAL_MINUTES` | N | `15` | Minutes between periodic storage calculations. |
 | `RADEGAST_ENABLE_DEVICE_DELETION_WORKER` | N | `true` | Enables or disables the deleted device cleanup worker. |
 | `RADEGAST_DEVICE_DELETION_INTERVAL_MINUTES` | N | `15` | Minutes between device cleanup runs. |
+| `RADEGAST_DEFAULT_USER_QUOTA_MB` | N | _(none)_ | Default storage quota per user in megabytes (`none` = unlimited). |
+| `RADEGAST_DEFAULT_GROUP_QUOTA_MB` | N | _(none)_ | Default overall storage quota per device group in megabytes (`none` = unlimited). |
+| `RADEGAST_DEFAULT_DEVICE_QUOTA_MB` | N | _(none)_ | Default per-device storage quota in megabytes (`none` = unlimited). |
+| `RADEGAST_ENABLE_QUOTA_ENFORCEMENT_WORKER` | N | `true` | Enables or disables the background storage quota enforcement worker. |
+| `RADEGAST_QUOTA_ENFORCEMENT_INTERVAL_MINUTES` | N | `15` | Minutes between storage quota enforcement runs. |
 | `RADEGAST_WORKER_LOCK_PATH` | N | `/tmp/radegast-console.lock` | Path to the file lock used for single-instance worker execution. |
 | `RADEGAST_MFA_REQUIRED_LEVEL_ADMIN` | N | `hardware_token` | Required MFA level for Admin accounts (`none`, `otp`, `hardware_token`). |
 | `RADEGAST_MFA_REQUIRED_LEVEL_MAINTAINER` | N | `none` | Required MFA level for Maintainer accounts (`none`, `otp`, `hardware_token`). |

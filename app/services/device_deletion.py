@@ -1,7 +1,6 @@
 import asyncio
-import logging
+import time
 
-from filelock import Timeout
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,9 +10,9 @@ from app.models.associations import device_group_devices
 from app.models.device import Device
 from app.models.exclusion import Exclusion
 from app.models.log import Log, LogSeen
-from app.utils import get_worker_lock
+from app.utils import get_worker_logger, run_worker_step
 
-logger = logging.getLogger(__name__)
+logger = get_worker_logger("device_deletion")
 
 BATCH_SIZE = 1000
 
@@ -24,7 +23,8 @@ async def delete_device_logs_and_device(device_id: int, session: AsyncSession) -
     clearing Exclusion.alert_id and LogSeen references first. Once all logs are gone, delete
     the device group associations and the device itself.
     """
-    logger.info(f"Starting background cleanup for deleted device ID {device_id}...")
+    logger.info("[DEVICE_DELETION] Starting cleanup for deleted device ID %d", device_id)
+    total_logs_deleted = 0
 
     # Batch delete logs
     while True:
@@ -42,7 +42,8 @@ async def delete_device_logs_and_device(device_id: int, session: AsyncSession) -
         # Delete Logs
         await session.execute(delete(Log).where(Log.id.in_(log_ids)))
         await session.commit()
-        logger.debug(f"Deleted batch of {len(log_ids)} logs for device {device_id}")
+        total_logs_deleted += len(log_ids)
+        logger.info("[DEVICE_DELETION] Device %d: deleted batch of %d log(s) (total=%d)", device_id, len(log_ids), total_logs_deleted)
 
     # Remove device group associations
     await session.execute(delete(device_group_devices).where(device_group_devices.c.device_id == device_id))
@@ -50,41 +51,43 @@ async def delete_device_logs_and_device(device_id: int, session: AsyncSession) -
     # Delete device
     await session.execute(delete(Device).where(Device.id == device_id))
     await session.commit()
-    logger.info(f"Successfully finished background cleanup for deleted device ID {device_id}")
+    logger.info("[DEVICE_DELETION] Finished cleanup for deleted device ID %d (logs_deleted=%d)", device_id, total_logs_deleted)
+
+
+async def _cleanup_deleted_devices_in_session(session: AsyncSession) -> int:
+    result = await session.execute(select(Device.id).where(Device.deleted_at.isnot(None)))
+    deleted_device_ids = result.scalars().all()
+    if deleted_device_ids:
+        logger.info("[DEVICE_DELETION] Found %d soft-deleted device(s) to clean up", len(deleted_device_ids))
+
+    cleaned = 0
+    for dev_id in deleted_device_ids:
+        try:
+            await delete_device_logs_and_device(dev_id, session)
+            cleaned += 1
+        except Exception as e:
+            logger.error("[DEVICE_DELETION] Failed to clean up deleted device %d: %s", dev_id, e)
+            await session.rollback()
+    return cleaned
 
 
 async def process_deleted_devices(session: AsyncSession | None = None) -> None:
     """Find all devices marked with deleted_at and delete their logs and device records."""
+    started = time.monotonic()
+    logger.info("[DEVICE_DELETION] Checking for soft-deleted devices")
     if session is not None:
-        result = await session.execute(select(Device.id).where(Device.deleted_at.isnot(None)))
-        deleted_device_ids = result.scalars().all()
-        for dev_id in deleted_device_ids:
-            try:
-                await delete_device_logs_and_device(dev_id, session)
-            except Exception as e:
-                logger.error(f"Failed to clean up deleted device {dev_id}: {e}")
-                await session.rollback()
+        cleaned = await _cleanup_deleted_devices_in_session(session)
     else:
         async with app.database.async_session() as s:
-            result = await s.execute(select(Device.id).where(Device.deleted_at.isnot(None)))
-            deleted_device_ids = result.scalars().all()
-            for dev_id in deleted_device_ids:
-                try:
-                    await delete_device_logs_and_device(dev_id, s)
-                except Exception as e:
-                    logger.error(f"Failed to clean up deleted device {dev_id}: {e}")
-                    await s.rollback()
+            cleaned = await _cleanup_deleted_devices_in_session(s)
+    elapsed = time.monotonic() - started
+    logger.info("[DEVICE_DELETION] Completed device deletion check in %.3fs (devices_cleaned=%d)", elapsed, cleaned)
 
 
 async def process_deleted_devices_loop() -> None:
     """Background worker loop running every configured minutes to clean up deleted devices."""
-    lock = get_worker_lock()
+    interval_minutes = max(1, settings.device_deletion_interval_minutes)
+    logger.info("[DEVICE_DELETION] Worker started (interval=%dm)", interval_minutes)
     while True:
-        try:
-            async with lock:
-                await process_deleted_devices()
-        except Timeout:
-            pass
-        except Exception as e:
-            logger.error(f"[DEVICE DELETION WORKER ERROR] {e}")
+        await run_worker_step("DEVICE_DELETION", logger, process_deleted_devices)
         await asyncio.sleep(max(1, settings.device_deletion_interval_minutes) * 60)

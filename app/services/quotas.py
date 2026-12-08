@@ -1,7 +1,6 @@
 import asyncio
-import logging
+import time
 
-from filelock import Timeout
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -18,9 +17,9 @@ from app.models.user import User
 from app.schemas.device import DeviceResponse
 from app.schemas.team import DeviceGroupResponse
 from app.services.space_usage import compute_all_space_usage, get_descendant_team_ids
-from app.utils import get_worker_lock
+from app.utils import get_worker_logger, run_worker_step
 
-logger = logging.getLogger(__name__)
+logger = get_worker_logger("quotas")
 
 BATCH_SIZE = 500
 BYTES_PER_MB = 1024 * 1024
@@ -135,12 +134,13 @@ async def _delete_oldest_logs_to_free_bytes(
     device_ids: list[int],
     bytes_to_free: int,
     session: AsyncSession,
-) -> int:
+) -> tuple[int, int]:
     """Delete oldest logs across device_ids in batches until at least bytes_to_free is restored."""
     if not device_ids or bytes_to_free <= 0:
-        return 0
+        return 0, 0
 
     total_freed = 0
+    total_deleted = 0
     remaining = bytes_to_free
 
     while remaining > 0:
@@ -185,33 +185,49 @@ async def _delete_oldest_logs_to_free_bytes(
 
         await session.commit()
         total_freed += batch_freed
+        total_deleted += len(ids_to_delete)
         remaining -= batch_freed
 
         if len(ids_to_delete) < len(rows):
             break
 
-    return total_freed
+    return total_freed, total_deleted
 
 
-async def _enforce_device_quotas(session: AsyncSession) -> None:
+async def _enforce_device_quotas(session: AsyncSession) -> tuple[int, int]:
     """Delete oldest logs for any active device exceeding its effective per-device quota."""
     res = await session.execute(select(Device).options(selectinload(Device.groups)).where(Device.deleted_at.is_(None)))
     devices = res.scalars().all()
 
+    total_freed = 0
+    total_deleted = 0
     for device in devices:
         quota = resolve_device_quota_bytes(device)
         used = int(device.total_space_used or 0)
         if quota is not None and used > quota:
-            freed = await _delete_oldest_logs_to_free_bytes([device.id], used - quota, session)
-            if freed > 0:
-                logger.info(f"Device {device.id} exceeded quota ({used} > {quota} bytes); freed {freed} bytes")
+            freed, deleted = await _delete_oldest_logs_to_free_bytes([device.id], used - quota, session)
+            total_freed += freed
+            total_deleted += deleted
+            if deleted > 0 or freed > 0:
+                logger.info(
+                    "[QUOTA_ENFORCEMENT] Device %d (%s) exceeded quota (%d > %d bytes); freed %d bytes (%d logs deleted)",
+                    device.id,
+                    device.name,
+                    used,
+                    quota,
+                    freed,
+                    deleted,
+                )
+    return total_freed, total_deleted
 
 
-async def _enforce_group_quotas(session: AsyncSession) -> None:
+async def _enforce_group_quotas(session: AsyncSession) -> tuple[int, int]:
     """Delete oldest logs across devices in any group exceeding its overall quota."""
     res = await session.execute(select(DeviceGroup))
     groups = res.scalars().all()
 
+    total_freed = 0
+    total_deleted = 0
     for group in groups:
         quota = resolve_group_quota_bytes(group)
         if quota is None:
@@ -232,12 +248,23 @@ async def _enforce_group_quotas(session: AsyncSession) -> None:
         device_ids = [row[0] for row in dev_rows]
         group_usage = sum(int(row[1] or 0) for row in dev_rows)
         if group_usage > quota:
-            freed = await _delete_oldest_logs_to_free_bytes(device_ids, group_usage - quota, session)
-            if freed > 0:
-                logger.info(f"Group {group.id} exceeded quota ({group_usage} > {quota} bytes); freed {freed} bytes")
+            freed, deleted = await _delete_oldest_logs_to_free_bytes(device_ids, group_usage - quota, session)
+            total_freed += freed
+            total_deleted += deleted
+            if deleted > 0 or freed > 0:
+                logger.info(
+                    "[QUOTA_ENFORCEMENT] Group %d (%s) exceeded quota (%d > %d bytes); freed %d bytes (%d logs deleted)",
+                    group.id,
+                    group.name,
+                    group_usage,
+                    quota,
+                    freed,
+                    deleted,
+                )
+    return total_freed, total_deleted
 
 
-async def _enforce_user_quotas(session: AsyncSession) -> None:
+async def _enforce_user_quotas(session: AsyncSession) -> tuple[int, int]:
     """Delete oldest logs across devices under qualifying root teams for any user exceeding quota."""
     res_teams = await session.execute(select(Team))
     all_teams = res_teams.scalars().all()
@@ -251,11 +278,13 @@ async def _enforce_user_quotas(session: AsyncSession) -> None:
             qualifying_root_team_ids.add(t.id)
 
     if not qualifying_root_team_ids:
-        return
+        return 0, 0
 
     res_users = await session.execute(select(User))
     all_users = res_users.scalars().all()
 
+    total_freed = 0
+    total_deleted = 0
     for user in all_users:
         quota = resolve_user_quota_bytes(user)
         if quota is None:
@@ -295,35 +324,53 @@ async def _enforce_user_quotas(session: AsyncSession) -> None:
         device_ids = [row[0] for row in dev_rows]
         user_usage = sum(int(row[1] or 0) for row in dev_rows)
         if user_usage > quota:
-            freed = await _delete_oldest_logs_to_free_bytes(device_ids, user_usage - quota, session)
-            if freed > 0:
-                logger.info(f"User {user.id} exceeded quota ({user_usage} > {quota} bytes); freed {freed} bytes")
+            freed, deleted = await _delete_oldest_logs_to_free_bytes(device_ids, user_usage - quota, session)
+            total_freed += freed
+            total_deleted += deleted
+            if deleted > 0 or freed > 0:
+                logger.info(
+                    "[QUOTA_ENFORCEMENT] User %d (%s) exceeded quota (%d > %d bytes); freed %d bytes (%d logs deleted)",
+                    user.id,
+                    user.email,
+                    user_usage,
+                    quota,
+                    freed,
+                    deleted,
+                )
+    return total_freed, total_deleted
 
 
 async def enforce_all_quotas(session: AsyncSession | None = None) -> None:
     """Enforce per-device, device group, and user storage quotas and refresh aggregated space usages."""
+    started = time.monotonic()
+    logger.info("[QUOTA_ENFORCEMENT] Starting quota enforcement check")
     if session is not None:
-        await _enforce_device_quotas(session)
-        await _enforce_group_quotas(session)
-        await _enforce_user_quotas(session)
+        d_freed, d_deleted = await _enforce_device_quotas(session)
+        g_freed, g_deleted = await _enforce_group_quotas(session)
+        u_freed, u_deleted = await _enforce_user_quotas(session)
         await compute_all_space_usage(session)
     else:
         async with app.database.async_session() as s:
-            await _enforce_device_quotas(s)
-            await _enforce_group_quotas(s)
-            await _enforce_user_quotas(s)
+            d_freed, d_deleted = await _enforce_device_quotas(s)
+            g_freed, g_deleted = await _enforce_group_quotas(s)
+            u_freed, u_deleted = await _enforce_user_quotas(s)
             await compute_all_space_usage(s)
+
+    total_freed = d_freed + g_freed + u_freed
+    total_deleted = d_deleted + g_deleted + u_deleted
+    elapsed = time.monotonic() - started
+    logger.info(
+        "[QUOTA_ENFORCEMENT] Completed quota enforcement in %.3fs (freed_bytes=%d, logs_deleted=%d)",
+        elapsed,
+        total_freed,
+        total_deleted,
+    )
 
 
 async def process_quota_enforcement_loop() -> None:
     """Background worker loop periodically enforcing storage quotas."""
-    lock = get_worker_lock()
+    interval_minutes = max(1, settings.quota_enforcement_interval_minutes)
+    logger.info("[QUOTA_ENFORCEMENT] Worker started (interval=%dm)", interval_minutes)
     while True:
-        try:
-            async with lock:
-                await enforce_all_quotas()
-        except Timeout:
-            pass
-        except Exception as e:
-            logger.error(f"[QUOTA ENFORCEMENT WORKER ERROR] {e}")
+        await run_worker_step("QUOTA_ENFORCEMENT", logger, enforce_all_quotas)
         await asyncio.sleep(max(1, settings.quota_enforcement_interval_minutes) * 60)

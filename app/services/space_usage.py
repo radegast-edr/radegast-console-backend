@@ -1,7 +1,6 @@
 import asyncio
-import logging
+import time
 
-from filelock import Timeout
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,9 +11,9 @@ from app.models.device import Device
 from app.models.device_group import DeviceGroup
 from app.models.team import PermissionAdmin, Team
 from app.models.user import User
-from app.utils import get_worker_lock
+from app.utils import get_worker_logger, run_worker_step
 
-logger = logging.getLogger(__name__)
+logger = get_worker_logger("space_usage")
 
 
 async def compute_device_group_space_usage(session: AsyncSession) -> None:
@@ -38,6 +37,8 @@ async def compute_device_group_space_usage(session: AsyncSession) -> None:
     for gid in all_group_ids:
         usage = int(group_usage_map.get(gid, 0))
         await session.execute(update(DeviceGroup).where(DeviceGroup.id == gid).values(total_space_used=usage))
+
+    logger.info("[SPACE_USAGE] Updated space usage for %d device group(s)", len(all_group_ids))
 
 
 def get_descendant_team_ids(root_team_id: int, parent_to_children: dict[int, list[int]]) -> set[int]:
@@ -93,6 +94,8 @@ async def compute_team_space_usage(session: AsyncSession) -> None:
         )
         team_usage = int(res_devices.scalar() or 0)
         await session.execute(update(Team).where(Team.id == team.id).values(total_space_used=team_usage))
+
+    logger.info("[SPACE_USAGE] Updated space usage for %d team(s)", len(all_teams))
 
 
 async def compute_user_space_usage(session: AsyncSession) -> None:
@@ -151,6 +154,8 @@ async def compute_user_space_usage(session: AsyncSession) -> None:
         user_usage = int(res_user_devices.scalar() or 0)
         await session.execute(update(User).where(User.id == user_id).values(total_space_used=user_usage))
 
+    logger.info("[SPACE_USAGE] Updated space usage for %d user(s)", len(all_user_ids))
+
 
 async def compute_all_space_usage(session: AsyncSession | None = None) -> None:
     """
@@ -159,6 +164,8 @@ async def compute_all_space_usage(session: AsyncSession | None = None) -> None:
     2. Qualifying teams
     3. Users
     """
+    started = time.monotonic()
+    logger.info("[SPACE_USAGE] Starting space usage calculation")
     if session is not None:
         await compute_device_group_space_usage(session)
         await compute_team_space_usage(session)
@@ -170,17 +177,14 @@ async def compute_all_space_usage(session: AsyncSession | None = None) -> None:
             await compute_team_space_usage(s)
             await compute_user_space_usage(s)
             await s.commit()
+    elapsed = time.monotonic() - started
+    logger.info("[SPACE_USAGE] Completed space usage calculation in %.3fs", elapsed)
 
 
 async def process_space_usage_loop() -> None:
     """Background worker loop periodically calculating space usages."""
-    lock = get_worker_lock()
+    interval_minutes = max(1, settings.space_usage_interval_minutes)
+    logger.info("[SPACE_USAGE] Worker started (interval=%dm)", interval_minutes)
     while True:
-        try:
-            async with lock:
-                await compute_all_space_usage()
-        except Timeout:
-            pass
-        except Exception as e:
-            logger.error(f"[SPACE USAGE WORKER ERROR] {e}")
+        await run_worker_step("SPACE_USAGE", logger, compute_all_space_usage)
         await asyncio.sleep(max(1, settings.space_usage_interval_minutes) * 60)

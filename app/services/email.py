@@ -1,11 +1,11 @@
 import asyncio
 import random
 import re
+import time
 from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 
 import aiosmtplib
-from filelock import Timeout
 from jinja2 import Template
 from sqlalchemy import delete, select
 
@@ -16,7 +16,9 @@ from app.models.log import LogSeverity
 from app.models.queued_email import QueuedEmail
 from app.models.user import User, UserRole
 from app.services.auth import create_signed_token
-from app.utils import ensure_utc, get_worker_lock, utc_now
+from app.utils import ensure_utc, get_worker_logger, run_worker_step, utc_now
+
+logger = get_worker_logger("email")
 
 VERIFY_EMAIL_TEMPLATE = Template("""
 <html>
@@ -719,6 +721,7 @@ def combine_html_bodies(html_bodies: list[str]) -> str:
 
 
 async def process_email_queue():
+    started = time.monotonic()
     intervals = [int(x.strip()) for x in settings.email_bulk_intervals.split(",")]
     now = utc_now()
 
@@ -727,6 +730,7 @@ async def process_email_queue():
         queued_emails = result.scalars().all()
 
         if not queued_emails:
+            logger.debug("[EMAIL_QUEUE] No due emails in queue")
             return
 
         groups = {}
@@ -735,6 +739,10 @@ async def process_email_queue():
             if key not in groups:
                 groups[key] = []
             groups[key].append(qe)
+
+        logger.info("[EMAIL_QUEUE] Processing %d queued email(s) across %d recipient group(s)", len(queued_emails), len(groups))
+        sent_batches = 0
+        sent_emails = 0
 
         for (email_to, email_type), emails in groups.items():
             result_state = await session.execute(
@@ -818,16 +826,21 @@ async def process_email_queue():
                 ids_to_delete = [e.id for e in emails]
                 await session.execute(delete(QueuedEmail).where(QueuedEmail.id.in_(ids_to_delete)))
                 await session.commit()
+                sent_batches += 1
+                sent_emails += event_count
+                logger.info("[EMAIL_QUEUE] Sent email type=%s to=%s (events=%d)", email_type, email_to, event_count)
+
+        elapsed = time.monotonic() - started
+        logger.info(
+            "[EMAIL_QUEUE] Completed email queue pass in %.3fs (sent_batches=%d, sent_emails=%d)",
+            elapsed,
+            sent_batches,
+            sent_emails,
+        )
 
 
 async def process_email_queue_loop():
-    lock = get_worker_lock()
+    logger.info("[EMAIL_QUEUE] Worker started (interval=5-60s)")
     while True:
-        try:
-            async with lock:
-                await process_email_queue()
-        except Timeout:
-            pass
-        except Exception as e:
-            print(f"[EMAIL QUEUE WORKER ERROR] {e}")
+        await run_worker_step("EMAIL_QUEUE", logger, process_email_queue)
         await asyncio.sleep(random.randint(5, 60))

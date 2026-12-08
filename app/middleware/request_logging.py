@@ -1,19 +1,11 @@
-import logging
-import sys
-
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
 from app.config import settings
 from app.middleware.session import parse_session_cookie
-from app.utils import get_client_ip
+from app.utils import configure_stream_logger, get_client_ip
 
-logger = logging.getLogger("radegast.access")
-logger.setLevel(logging.INFO)
-handler = logging.StreamHandler(sys.stderr)
-formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z")
-handler.setFormatter(formatter)
-logger.addHandler(handler)
+logger = configure_stream_logger("radegast.access")
 
 
 def get_request_session_label(request: Request) -> str:

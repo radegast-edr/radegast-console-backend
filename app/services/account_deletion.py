@@ -1,8 +1,7 @@
 import asyncio
-import logging
 import random
+import time
 
-from filelock import Timeout
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -25,9 +24,9 @@ from app.services.permissions import (
     has_team_pack_permission,
     mark_team_groups_refresh,
 )
-from app.utils import get_worker_lock, utc_now
+from app.utils import get_worker_logger, run_worker_step, utc_now
 
-logger = logging.getLogger(__name__)
+logger = get_worker_logger("account_deletion")
 
 
 async def check_user_can_be_deleted(user_id: int, db: AsyncSession) -> list[str]:
@@ -306,11 +305,19 @@ async def perform_user_deletion(user_id: int, db: AsyncSession) -> None:
     # Delete the user (cascades public_keys, hardware_tokens, api_keys, key_transfers, team_invitations, logs_seen)
     await db.delete(user)
     await db.commit()
-    logger.info(f"Successfully deleted user ID {user_id} and pruned orphaned resources.")
+    logger.info(
+        "[ACCOUNT_DELETION] Deleted user ID %d and pruned orphaned resources (teams=%d, groups=%d, devices=%d, packs=%d)",
+        user_id,
+        len(teams_to_delete),
+        len(groups_to_delete),
+        len(devices_to_delete),
+        len(packs_to_delete),
+    )
 
 
 async def process_account_deletions() -> None:
     """Check for users whose account deletion grace period has expired and delete them."""
+    started = time.monotonic()
     now = utc_now()
     async with app.database.async_session() as session:
         result = await session.execute(
@@ -320,23 +327,31 @@ async def process_account_deletions() -> None:
             )
         )
         expired_user_ids = result.scalars().all()
+        if not expired_user_ids:
+            logger.debug("[ACCOUNT_DELETION] No expired accounts pending deletion")
+            return
 
+        logger.info("[ACCOUNT_DELETION] Found %d expired account(s) scheduled for deletion", len(expired_user_ids))
+        deleted = 0
         for uid in expired_user_ids:
             try:
                 await perform_user_deletion(uid, session)
+                deleted += 1
             except Exception as e:
-                logger.error(f"Failed to process scheduled account deletion for user {uid}: {e}")
+                logger.error("[ACCOUNT_DELETION] Failed to process scheduled account deletion for user %d: %s", uid, e)
+
+        elapsed = time.monotonic() - started
+        logger.info(
+            "[ACCOUNT_DELETION] Completed account deletion pass in %.3fs (deleted=%d/%d)",
+            elapsed,
+            deleted,
+            len(expired_user_ids),
+        )
 
 
 async def process_account_deletions_loop() -> None:
     """Background worker loop checking for expired deletion grace periods."""
-    lock = get_worker_lock()
+    logger.info("[ACCOUNT_DELETION] Worker started (interval=60-300s)")
     while True:
-        try:
-            async with lock:
-                await process_account_deletions()
-        except Timeout:
-            pass
-        except Exception as e:
-            logger.error(f"[ACCOUNT DELETION WORKER ERROR] {e}")
+        await run_worker_step("ACCOUNT_DELETION", logger, process_account_deletions)
         await asyncio.sleep(random.randint(60, 300))  # noqa: S311

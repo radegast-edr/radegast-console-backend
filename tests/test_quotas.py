@@ -430,3 +430,92 @@ async def test_enforce_quotas_handles_empty_or_out_of_sync_logs(db_session, monk
 
     remaining = (await db_session.execute(select(Log).where(Log.device_id == dev.id))).scalars().all()
     assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_enforce_all_quotas_without_session_commits_small_batches(db_session, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "default_device_quota_mb", None)
+    monkeypatch.setattr(settings, "default_group_quota_mb", None)
+    monkeypatch.setattr(settings, "default_user_quota_mb", None)
+
+    assert quota_service.BATCH_SIZE == 50
+    assert quota_service.MAX_BATCH_BYTES == 5 * 1024 * 1024
+
+    grp = DeviceGroup(name="BatchGrp", device_quota_bytes=150)
+    dev = Device(name="BatchDev", token="tok-batch", total_space_used=1200)
+    db_session.add_all([grp, dev])
+    await db_session.flush()
+    await db_session.execute(device_group_devices.insert().values(device_group_id=grp.id, device_id=dev.id))
+
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    logs = [
+        Log(
+            device_id=dev.id,
+            time=t0 + timedelta(seconds=i),
+            content="x" * 10,
+            bytes_used=10,
+        )
+        for i in range(120)
+    ]
+    db_session.add_all(logs)
+    await db_session.commit()
+    dev_id = dev.id
+
+    with caplog.at_level("INFO", logger="radegast.worker.quotas"):
+        await quota_service.enforce_all_quotas()
+
+    db_session.expire_all()
+    remaining = (await db_session.execute(select(Log).where(Log.device_id == dev_id).order_by(Log.time.asc()))).scalars().all()
+    assert len(remaining) == 15
+    assert remaining[0].time.replace(tzinfo=UTC) == t0 + timedelta(seconds=105)
+
+    refreshed_dev = (await db_session.execute(select(Device).where(Device.id == dev_id))).scalar_one()
+    assert refreshed_dev.total_space_used == 150
+
+    batch_logs = [r.getMessage() for r in caplog.records if "Deleted batch of" in r.getMessage()]
+    assert len(batch_logs) == 3
+    assert "Deleted batch of 50 log(s)" in batch_logs[0]
+    assert "Deleted batch of 50 log(s)" in batch_logs[1]
+    assert "Deleted batch of 5 log(s)" in batch_logs[2]
+
+
+@pytest.mark.asyncio
+async def test_enforce_all_quotas_respects_max_batch_bytes_and_multi_device_order(db_session, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "default_device_quota_mb", None)
+    monkeypatch.setattr(settings, "default_group_quota_mb", None)
+    monkeypatch.setattr(settings, "default_user_quota_mb", None)
+    monkeypatch.setattr(quota_service, "MAX_BATCH_BYTES", 250)
+
+    grp = DeviceGroup(name="ByteCapGrp", quota_bytes=200)
+    d1 = Device(name="D1", token="tok-d1", total_space_used=400)
+    d2 = Device(name="D2", token="tok-d2", total_space_used=400)
+    db_session.add_all([grp, d1, d2])
+    await db_session.flush()
+    await db_session.execute(
+        device_group_devices.insert(),
+        [
+            {"device_group_id": grp.id, "device_id": d1.id},
+            {"device_group_id": grp.id, "device_id": d2.id},
+        ],
+    )
+
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    # 4 logs of 200 bytes each (800 total, quota 200 -> must delete 3 oldest in 3 separate 1-log batches due to 250B cap)
+    l1 = Log(device_id=d2.id, time=t0, content="a", bytes_used=200)
+    l2 = Log(device_id=d1.id, time=t0, content="b", bytes_used=200)  # tied timestamp, higher id
+    l3 = Log(device_id=d1.id, time=t0 + timedelta(seconds=1), content="c", bytes_used=200)
+    l4 = Log(device_id=d2.id, time=t0 + timedelta(seconds=2), content="d", bytes_used=200)
+    db_session.add_all([l1, l2, l3, l4])
+    await db_session.commit()
+    l4_id = l4.id
+
+    with caplog.at_level("INFO", logger="radegast.worker.quotas"):
+        await quota_service.enforce_all_quotas()
+
+    db_session.expire_all()
+    remaining = (await db_session.execute(select(Log).order_by(Log.time.asc(), Log.id.asc()))).scalars().all()
+    assert [log.id for log in remaining] == [l4_id]
+
+    batch_logs = [r.getMessage() for r in caplog.records if "Deleted batch of" in r.getMessage()]
+    assert len(batch_logs) == 3
+    assert all("Deleted batch of 1 log(s)" in msg for msg in batch_logs)
